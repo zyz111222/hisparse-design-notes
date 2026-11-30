@@ -1,0 +1,413 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="vllm-ascend PR #23855（aacaa9982）设计笔记：在锁定 vLLM Core c410543d 上零 Core monkey-patch 独立完成 DeepSeek-V4.1 A5 HiSparse 选择性 KV 卸载适配，含分层架构图、四项核心机制源码精讲、调度器边界说明与性能验收优化路线。"><title>#23855 DeepSeek-V4.1 HiSparse 独立适配设计｜HiSparse / PCP 设计笔记</title><style>
+:root{--bg:#f5f2e9;--paper:#fffef9;--ink:#173c40;--text:#304347;--muted:#687976;--accent:#236e77;--line:#cfd9d3;--warm:#a56b28;--wash:#e9eeea;--red:#9e332b;--soft-teal:#e3f0ef;--soft-warm:#f7ebd8;--soft-red:#fdf6f5}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.85 "Microsoft YaHei","PingFang SC",sans-serif}
+a{color:var(--accent);text-underline-offset:4px}
+a:hover{color:var(--warm)}
+button,summary,a{touch-action:manipulation}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid var(--warm);outline-offset:3px}
+h1,h2,h3,h4{color:var(--ink);line-height:1.4}
+h1{font:700 clamp(30px,3.6vw,48px)/1.22 "SimSun","Songti SC",serif;letter-spacing:-0.8px;margin:18px 0}
+h2{font-size:25px;margin:0 0 14px}
+h3{font-size:19px;margin:26px 0 10px}
+h4{font-size:16px;margin:18px 0 8px}
+p{margin:0 0 15px}
+ul,ol{margin:0 0 16px;padding-left:22px}
+li{margin-bottom:6px}
+strong{color:var(--ink)}
+code,.mono{font-family:Consolas,"Cascadia Mono","Courier New",monospace;font-size:.87em;overflow-wrap:anywhere;background:rgba(35,110,119,.07);padding:1px 5px;border-radius:3px}
+pre code{background:transparent;padding:0;border-radius:0}
+.layout{display:grid;grid-template-columns:252px minmax(0,1fr);gap:40px;max-width:1560px;padding:40px 36px 72px;margin:auto}
+.layout>main{min-width:0}
+.rail{position:sticky;top:24px;align-self:start;max-height:calc(100vh - 48px);overflow:auto;padding-right:12px}
+.brand{font:12px/1.7 Consolas,monospace;letter-spacing:2px;color:var(--accent);border-bottom:2px solid var(--ink);padding-bottom:15px;margin-bottom:15px}
+.rail .site-nav{display:block;border-bottom:1px solid var(--line);margin-bottom:15px;padding-bottom:13px}
+.site-nav a{padding:7px 10px;display:block;border-left:2px solid transparent;font-size:13px;text-decoration:none;border-bottom:1px solid var(--line)}
+.site-nav a[aria-current=page]{background:var(--wash);border-left-color:var(--accent);font-weight:700;color:var(--ink)}
+.rail .toc a{display:block;padding:6px 0;text-decoration:none;font-size:12px;line-height:1.55;border-bottom:1px solid var(--line)}
+.rail .toc a.active{font-weight:700;color:var(--ink);border-left:3px solid var(--accent);padding-left:8px}
+.rail .toc b{font:11px Consolas,monospace;color:var(--muted);display:inline-block;min-width:24px;margin-right:6px}
+.tools{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
+button{font:12px/1.5 "Microsoft YaHei",sans-serif;padding:6px 10px;background:var(--paper);color:var(--accent);border:1px solid var(--line);border-radius:3px;cursor:pointer}
+button:hover{border-color:var(--accent);background:var(--wash)}
+.eyebrow,.num{font:12px/1.6 Consolas,monospace;letter-spacing:2px;color:var(--accent)}
+.lede{font-size:18px;max-width:940px}
+.meta{font-size:13px;border-block:1px solid var(--line);padding:14px 0;margin:20px 0}
+.meta p{margin:4px 0}
+.chapter{padding:38px 0 26px;border-bottom:1px solid var(--line)}
+.num{display:block;margin-bottom:8px}
+.takeaway{border-left:4px solid var(--accent);background:var(--wash);padding:18px 22px;margin:20px 0;border-radius:0 5px 5px 0}
+.note{font-size:14px;background:#f2e9d9;border-left:3px solid var(--warm);padding:15px 20px;margin:20px 0;border-radius:0 5px 5px 0}
+.warn{font-size:14px;background:var(--soft-red);border-left:3px solid var(--red);padding:15px 20px;margin:20px 0;border-radius:0 5px 5px 0}
+.math-box{background:var(--paper);border:1px solid var(--line);border-left:4px solid var(--ink);padding:16px 20px;margin:20px 0;border-radius:4px;font-family:Consolas,"Cascadia Mono","Microsoft YaHei",monospace;font-size:13.5px;line-height:1.85;overflow-x:auto}
+.math-box .hl{color:var(--accent);font-weight:700}
+.math-box .hl-warm{color:var(--warm);font-weight:700}
+.math-box .hl-red{color:var(--red);font-weight:700}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin:20px 0}
+.grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:20px 0}
+.mini-card{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:16px 18px}
+.mini-card h4{margin:0 0 8px;font-size:15px}
+.mini-card p{margin:0;font-size:14px;line-height:1.7}
+.badge{display:inline-block;font:11px/1.4 Consolas,monospace;padding:2px 7px;border-radius:3px;border:1px solid var(--accent);color:var(--accent);background:var(--soft-teal);margin-right:6px;vertical-align:middle}
+.badge.warm{border-color:var(--warm);color:#7a4b12;background:var(--soft-warm)}
+.badge.red{border-color:var(--red);color:#7a221b;background:var(--soft-red)}
+.table-scroll{overflow:auto;margin:20px 0;border:1px solid var(--line);border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:13.5px;background:var(--paper);min-width:680px}
+th{background:var(--wash);color:var(--ink);text-align:left;font-weight:600}
+td,th{border-bottom:1px solid var(--line);padding:11px 14px;vertical-align:top}
+tr:last-child td{border-bottom:0}
+.diagram{margin:24px 0;border:1px solid var(--line);background:var(--paper);border-radius:7px;overflow:hidden}
+.diagram figcaption{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:12px 16px;background:var(--wash);font-size:14.5px;font-weight:600;color:var(--ink)}
+.diagram-scroll{overflow:auto;padding:12px 8px}
+.diagram svg{display:block;max-width:100%;height:auto;min-width:880px;font-family:"Microsoft YaHei","PingFang SC",Consolas,sans-serif}
+.diagram .caption{font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);margin:0;padding:11px 16px;line-height:1.7}
+.evidence{margin:20px 0;border:1px solid var(--line);background:#edf0e9;border-radius:5px;font-size:13px}
+summary{cursor:pointer;padding:12px 15px;color:var(--accent);font-weight:600;list-style-position:inside}
+details[open]>summary{border-bottom:1px solid var(--line)}
+.source{padding:12px 15px 4px}
+.source pre{margin:0 0 12px;padding:15px 16px;background:var(--paper);border:1px solid var(--line);border-radius:4px;overflow:auto;line-height:1.68;max-height:760px}
+.source pre code{font-size:12.2px;white-space:pre;overflow-wrap:normal;color:#1e3538}
+.explain-list{margin:14px 0 6px;padding:0;list-style:none}
+.explain-list li{background:var(--paper);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:4px;padding:11px 15px;margin-bottom:10px;font-size:14px;line-height:1.75}
+.explain-list li strong{color:var(--ink)}
+.rail small{font-size:11px;color:var(--muted);display:block;line-height:1.6}
+footer{padding-top:24px;font-size:12px;color:var(--muted)}
+#progress{position:fixed;top:0;left:0;height:3px;background:var(--accent);z-index:20;width:0}
+@media(max-width:1080px){.layout{grid-template-columns:minmax(0,1fr);padding:24px 20px 55px;gap:16px}.rail{position:static;max-height:none;padding:0}.rail .site-nav{display:flex;flex-wrap:wrap;gap:3px}.rail .site-nav a{flex:1;min-width:120px}.rail .toc{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px 16px}.rail small{display:none}.grid-2,.grid-3{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.layout{padding:20px 14px 45px}.rail .toc{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media print{.layout{display:block;padding:0}.rail,#progress,.tools{display:none}body{background:#fff;font-size:11.5px}.diagram{break-inside:avoid}.diagram-scroll{overflow:visible}.diagram svg{min-width:0;max-width:100%}.evidence:not([open]){display:none}.source pre{max-height:none;white-space:pre-wrap}.chapter{padding:18px 0}.table-scroll{overflow:visible}table{min-width:0;font-size:10.5px}}
+</style></head><body>
+<div id="progress" aria-hidden="true"></div>
+<div class="layout" id="top">
+<aside class="rail">
+  <div class="brand">PR #23855 DESIGN NOTE<br>DSV4.1 HISPARSE STANDALONE</div>
+  <nav class="site-nav" aria-label="主题导航">
+    <a href="index.html">目录首页</a>
+    <a href="hisparse.html">01 HiSparse 总览与详细机制</a>
+    <a href="pcp.html">02 PCP 原生设计</a>
+    <a href="hisparse-pcp.html">03 HiSparse + PCP 组合设计</a>
+    <a href="pr21892-walkthrough.html">04 #21892 图解设计</a>
+    <a href="pr22716-walkthrough.html">05 #22716 Prefill 整页对齐</a>
+    <a href="dsv41-hisparse-design.html" aria-current="page">06 #23855 DSV4.1 独立适配</a>
+  </nav>
+  <nav class="toc" aria-label="本页目录">
+    <a href="#c1"><b>01</b>背景：为什么不能等上游</a>
+    <a href="#c2"><b>02</b>端到端分层架构与数据流</a>
+    <a href="#c3"><b>03</b>零 Core Patch 四项机制</a>
+    <a href="#c4"><b>04</b>边界取舍：调度器不 Patch</a>
+    <a href="#c5"><b>05</b>性能现象与优化路线</a>
+  </nav>
+  <div class="tools">
+    <button type="button" id="toggle-evidence" aria-expanded="false">展开全部源码</button>
+    <button type="button" id="print-page">打印 / PDF</button>
+  </div>
+  <small>固定提交：<code>aacaa9982</code>（base <code>97354ef99</code>）<br>锁定 Core：<code>c410543d9</code>（未修改）<br>关联 PR：<a href="https://github.com/vllm-project/vllm-ascend/pull/23855">vllm-ascend#23855</a> · <a href="https://github.com/vllm-project/vllm-ascend/pull/23034">#23034</a></small>
+</aside>
+
+<main>
+<header>
+  <span class="eyebrow">PR #23855 · MODEL / A5 / HISPARSE · COMMIT AACAA9982</span>
+  <h1>DeepSeek-V4.1 HiSparse 独立适配设计：<br>零 Core Patch、C2 坐标对齐与性能优化路线</h1>
+  <p class="lede">如何在 <code>vllm-ascend</code> 锁定上游 Core（<code>c410543d</code>）且上游 <code>vllm#65905</code> / <code>#65970</code> 尚未合入的前提下，不引入全局 Core monkey-patch、仅通过已有子类与实例级封装完成 DeepSeek-V4.1（A5 MXFP4 + C2 压缩长 KV）的 HiSparse 选择性卸载？本篇按架构分层拆解设计思路、坐标推导、边界取舍与性能验收优化方向。</p>
+  <div class="meta">
+    <p><strong>独立适配 PR：</strong><a href="https://github.com/vllm-project/vllm-ascend/pull/23855">vllm-project/vllm-ascend#23855</a>（分支 <code>feat/dsv41-a5-hisparse-standalone</code> @ <code>aacaa9982</code>，base <code>97354ef99</code>）</p>
+    <p><strong>对照 PR（强依赖上游）：</strong><a href="https://github.com/vllm-project/vllm-ascend/pull/23034">vllm-project/vllm-ascend#23034</a>（@ <code>7abf40698</code>，要求上游 <a href="https://github.com/vllm-project/vllm/pull/65905">vllm#65905</a> + <a href="https://github.com/vllm-project/vllm/pull/65970">vllm#65970</a>）</p>
+    <p><strong>单测验证：</strong>在未修改 Core 容器（<code>192.168.45.34</code>）上 <code>test_deepseek_v41_hisparse.py</code>（10/10）、<code>test_deepseek_v41_cache.py</code>（155/155）、<code>test_hisparse_worker.py</code> 与 <code>test_hisparse_recycled_invalidate.py</code> 共 <strong>201 passed, 0 failed</strong>。</p>
+  </div>
+</header>
+
+<!-- ==================== SECTION 01 ==================== -->
+<section class="chapter" id="c1">
+  <span class="num">SECTION 01</span>
+  <h2>背景：DeepSeek-V4.1 的混合 KV 形态与上游依赖拆解</h2>
+  <p>与 GLM-5 / DeepSeek-V3.2 所有 MLA 层同构且压缩比为 1:1 不同，DeepSeek-V4.1 在 A5 上拥有四类异构缓存平面：<strong>SWA 滑动窗口 KV</strong>、<strong>Compressor 环形状态缓冲（<code>CircularBufferSpec</code>）</strong>、<strong>Split/Folded Indexer K 缓存</strong>，以及 <strong>4 个跨层共享的稀疏长上下文 KV 源（L2/L8/L14 为 C1，L20 为 C2 2:1 压缩）</strong>。其中 C2 源的逻辑块大小是 <code>block_size = 128</code> 个 token，但每页物理存储只有 <code>spec.num_states = 64</code> 行 MXFP4 数据（每行 <code>320 B</code>，整页 <code>20,480 B</code>）。</p>
+
+  <div class="grid-2">
+    <div class="mini-card">
+      <h4><span class="badge warm">方案对比 · #23034</span>等待上游 Core 合入</h4>
+      <p>直接调用上游 <code>vllm#65905</code> 新增的 <code>create_hisparse_cache_handle(..., storage_block_size=...)</code> 与 <code>HiSparseRuntime.invalidate_written_slots</code>。在当前锁定的 <code>c410543d</code> 上无法运行，必须等待两笔共 2,200+ 行的上游 PR 合入并升级 <code>vllm-main-verified.commit</code>。</p>
+    </div>
+    <div class="mini-card">
+      <h4><span class="badge">方案对比 · #23855</span>vllm-ascend 零 Core Patch 独立适配</h4>
+      <p>剥离上游 PR 中的 CUDA kernel 与 NVIDIA FlashMLA 后，Ascend 在 <code>c410543d</code> 上真正缺失的数据面能力仅 4 项，且全部落在 <code>vllm-ascend</code> <strong>已有的扩展点/子类内部</strong>。净增约 135 行即可在 <code>c410543d</code> 直接跑通，零全局 Core monkey-patch，且上游合入后自动切回原生路径。</p>
+    </div>
+  </div>
+
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr><th>上游 Core 缺失点</th><th>锁定 Core <code>c410543d</code> 现状</th><th><code>#23855</code> 本地解法</th><th>是否 Patch Core</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>HiSparseRuntime.invalidate_written_slots</code></td>
+          <td>Core 尚未暴露该方法</td>
+          <td><code>vllm_ascend/hisparse/cache_ops.py</code> 已原生实现 <code>HiSparseNPUOps.hisparse_invalidate_written_slots</code>，在 <code>finish_source_write()</code> 直接调用</td>
+          <td><strong>否</strong>（~10 行）</td>
+        </tr>
+        <tr>
+          <td><code>HiSparseHotSpec.blocks_per_request</code></td>
+          <td><code>layout.py</code> 按逻辑 <code>block_size=128</code> 算块数，C2 物理页仅 64 行导致 Hot 容量减半</td>
+          <td>在 <code>deepseek_v41/hisparse.py:cache_groups()</code> 中按 <code>cdiv(device_buffer_size, spec.num_states)</code> 修正</td>
+          <td><strong>否</strong>（~20 行）</td>
+        </tr>
+        <tr>
+          <td><code>storage_block_size</code> 绑定（64 vs 128）</td>
+          <td><code>bind_hisparse_kv_caches</code> 传 <code>block_size=128</code> 给 <code>bind_cache</code> / <code>bind_hot_cache</code>，触发 <code>128×320 &gt; 20480</code> 越界报错</td>
+          <td>在 <code>create_source_handle()</code> 返回的 <strong>handle 实例</strong>上包装 <code>bind_cache</code> / <code>bind_hot_cache</code>，转发 <code>block_size=64</code> 并记录逻辑块长 <code>128</code></td>
+          <td><strong>否</strong>（实例级，~25 行）</td>
+        </tr>
+        <tr>
+          <td>C2 压缩行/页 DMA（Mirror / Spill / Restore）</td>
+          <td><code>HiSparseConnectorWorker</code> 按 <code>kernel_block_size</code> 1:1 映射逻辑行与物理页</td>
+          <td>在已有子类 <code>AscendHiSparseConnectorWorker</code> 中覆写 4 个 DMA 方法并加入 <code>compressed_row_mirror_spans</code>；非压缩模型全透传 <code>super()</code></td>
+          <td><strong>否</strong>（子类覆写，~170 行）</td>
+        </tr>
+        <tr>
+          <td><code>KVCacheCoordinator</code> hot-first 提前回收</td>
+          <td><code>c410543d</code> 无 <code>get_transition_reclaimable_blocks</code></td>
+          <td><strong>明确不 Patch</strong>：不影响正确性与常规并发；仅影响 HBM 打满时的防抢占上限，等 <code>vllm#65970</code> 合入自然生效</td>
+          <td><strong>不改动</strong>（0 行）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ==================== SECTION 02 ==================== -->
+<section class="chapter" id="c2">
+  <span class="num">SECTION 02</span>
+  <h2>端到端分层架构与坐标转换数据流</h2>
+  <p>整个适配按生命周期拆分为四层：<strong>① Planner 分组层</strong>（决定哪些源进入 Host-backed HiSparse、哪些留在 GPU）、<strong>② Handle 实例绑定层</strong>（把 Core 传入的逻辑块长 <code>128</code> 转换为物理压缩行数 <code>64</code>）、<strong>③ Forward 注意力执行层</strong>（C2 满对写入、写后失效、Decode 换入与 Prefill 分流）、<strong>④ Worker DMA 传输层</strong>（逻辑 token span → 物理压缩行 span 的 D2H/H2D 搬运）。</p>
+
+  <figure class="diagram">
+    <figcaption><span>图 1：PR #23855 四层数据面架构与 C2（128 逻辑 token ↔ 64 物理行）坐标映射</span></figcaption>
+    <div class="diagram-scroll">
+      <svg viewBox="0 0 1040 500" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="ar-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#236e77"/></marker>
+          <marker id="ar-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#a56b28"/></marker>
+        </defs>
+
+        <!-- Layer 1: Planner -->
+        <rect x="16" y="14" width="1008" height="96" rx="7" fill="#f3f7f4" stroke="#bfd4cc"/>
+        <text x="32" y="37" font-size="13.5" font-weight="700" fill="#173c40">Layer 1 · Planner 分组层（kv_cache_config_builder.py + deepseek_v41/hisparse.py:cache_groups）</text>
+        <rect x="32" y="49" width="220" height="46" rx="5" fill="#e3f0ef" stroke="#236e77"/>
+        <text x="142" y="69" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">选中源（默认 dsv41_sources=[20]）</text>
+        <text x="142" y="86" text-anchor="middle" font-size="11" fill="#304347">Host Source + Resident + Hot</text>
+        <rect x="278" y="49" width="235" height="46" rx="5" fill="#fffef9" stroke="#236e77"/>
+        <text x="395" y="69" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">非卸载长 KV + 全量 Indexer K</text>
+        <text x="395" y="86" text-anchor="middle" font-size="11" fill="#304347">合并进 Group 1（共享 GPU block ID）</text>
+        <rect x="538" y="49" width="215" height="46" rx="5" fill="#fffef9" stroke="#687976"/>
+        <text x="645" y="69" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">Compressor Ring + SWA</text>
+        <text x="645" y="86" text-anchor="middle" font-size="11" fill="#304347">独立不别名（enable_kv_transfer=False）</text>
+        <rect x="778" y="49" width="230" height="46" rx="5" fill="#f7ebd8" stroke="#a56b28"/>
+        <text x="893" y="69" text-anchor="middle" font-size="12" font-weight="700" fill="#6c4213">C2 Hot 容量修正（#23855）</text>
+        <text x="893" y="86" text-anchor="middle" font-size="11" fill="#6c4213">blocks_per_req = cdiv(buf, 64)</text>
+
+        <!-- Layer 2: Binding -->
+        <rect x="16" y="128" width="1008" height="96" rx="7" fill="#fffef9" stroke="#cfd9d3"/>
+        <text x="32" y="151" font-size="13.5" font-weight="700" fill="#173c40">Layer 2 · 实例级绑定层（create_source_handle → _bind_compressed_storage）</text>
+        <rect x="32" y="163" width="250" height="46" rx="5" fill="#f5f2e9" stroke="#cfd9d3"/>
+        <text x="157" y="183" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">Core bind_hisparse_kv_caches</text>
+        <text x="157" y="200" text-anchor="middle" font-size="11" fill="#687976">固定传入 block_size=128（逻辑）</text>
+        <path d="M282,186 L342,186" fill="none" stroke="#a56b28" stroke-width="2.2" marker-end="url(#ar-w)"/>
+        <rect x="346" y="163" width="320" height="46" rx="5" fill="#f7ebd8" stroke="#a56b28"/>
+        <text x="506" y="183" text-anchor="middle" font-size="12" font-weight="700" fill="#6c4213">实例级包装 bind_cache / bind_hot_cache</text>
+        <text x="506" y="200" text-anchor="middle" font-size="11" fill="#6c4213">记录 _ascend_logical=128 · 转发 block_size=64</text>
+        <path d="M666,186 L726,186" fill="none" stroke="#236e77" stroke-width="2.2" marker-end="url(#ar-t)"/>
+        <rect x="730" y="163" width="278" height="46" rx="5" fill="#e3f0ef" stroke="#236e77"/>
+        <text x="869" y="183" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">PagedCacheView + PA_BBND 视图</text>
+        <text x="869" y="200" text-anchor="middle" font-size="11" fill="#304347">[B, 64, 320] · 20,480 B/页严格对齐</text>
+
+        <!-- Layer 3: Forward / Attention -->
+        <rect x="16" y="242" width="1008" height="106" rx="7" fill="#f3f7f4" stroke="#bfd4cc"/>
+        <text x="32" y="265" font-size="13.5" font-weight="700" fill="#173c40">Layer 3 · Forward 执行层（dsa_v41.py + deepseek_v41/hisparse.py）</text>
+        <rect x="32" y="278" width="225" height="54" rx="5" fill="#e3f0ef" stroke="#236e77"/>
+        <text x="144" y="299" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">1. resident_write_slots</text>
+        <text x="144" y="317" text-anchor="middle" font-size="11" fill="#304347">C2 仅 pos%2==1 满对写 slots//2</text>
+        <path d="M257,305 L292,305" fill="none" stroke="#236e77" stroke-width="2" marker-end="url(#ar-t)"/>
+        <rect x="296" y="278" width="270" height="54" rx="5" fill="#f7ebd8" stroke="#a56b28"/>
+        <text x="431" y="299" text-anchor="middle" font-size="12" font-weight="700" fill="#6c4213">2. finish_source_write（#23855）</text>
+        <text x="431" y="317" text-anchor="middle" font-size="11" fill="#6c4213">直调 cache_ops.hisparse_invalidate_written_slots</text>
+        <path d="M566,305 L601,305" fill="none" stroke="#236e77" stroke-width="2" marker-end="url(#ar-t)"/>
+        <rect x="605" y="278" width="403" height="54" rx="5" fill="#e3f0ef" stroke="#236e77"/>
+        <text x="806" y="299" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">3. resolve_attention（同索引组复用）</text>
+        <text x="806" y="317" text-anchor="middle" font-size="11" fill="#304347">Decode → swap_in(block=64) + 恒等页表 · Prefill → Resident直读或staging</text>
+
+        <!-- Layer 4: Worker DMA -->
+        <rect x="16" y="366" width="1008" height="118" rx="7" fill="#fffef9" stroke="#cfd9d3"/>
+        <text x="32" y="389" font-size="13.5" font-weight="700" fill="#173c40">Layer 4 · Worker DMA 传输层（hisparse/worker.py:AscendHiSparseConnectorWorker）</text>
+        <rect x="32" y="403" width="305" height="64" rx="5" fill="#f7ebd8" stroke="#a56b28"/>
+        <text x="184" y="424" text-anchor="middle" font-size="12" font-weight="700" fill="#6c4213">_enqueue_row_dma（D2H 逐行镜像）</text>
+        <text x="184" y="443" text-anchor="middle" font-size="11" fill="#6c4213">compressed_row_mirror_spans(128 → 64)</text>
+        <text x="184" y="459" text-anchor="middle" font-size="11" fill="#6c4213">丢弃未满对尾部，仅搬完整物理行</text>
+        <rect x="364" y="403" width="305" height="64" rx="5" fill="#e3f0ef" stroke="#236e77"/>
+        <text x="516" y="424" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">_enqueue_transfers / _restore_pages</text>
+        <text x="516" y="443" text-anchor="middle" font-size="11" fill="#304347">整页 D2H Spill 与 H2D Restore</text>
+        <text x="516" y="459" text-anchor="middle" font-size="11" fill="#304347">按 page_rows=64 计算 Host 偏移与字节数</text>
+        <rect x="696" y="403" width="312" height="64" rx="5" fill="#f5f2e9" stroke="#687976"/>
+        <text x="852" y="424" text-anchor="middle" font-size="12" font-weight="700" fill="#173c40">RecycledGroupInvalidator（块回收）</text>
+        <text x="852" y="443" text-anchor="middle" font-size="11" fill="#304347">worker.kernel_block_size 保持 64</text>
+        <text x="852" y="459" text-anchor="middle" font-size="11" fill="#304347">精确失效 block_id*64 + [0..63] 物理行</text>
+      </svg>
+    </div>
+    <p class="caption">关键不变量：对于 C2 压缩源（L20），调度器与槽位映射使用逻辑坐标（每块 128 token），而 Resident/Hot/Host 内存池、<code>device_global_indices</code> 与 DMA 字节偏移全部使用物理压缩坐标（每页 64 行 × 320 B = 20,480 B）。</p>
+  </figure>
+</section>
+
+<!-- ==================== SECTION 03 ==================== -->
+<section class="chapter" id="c3">
+  <span class="num">SECTION 03</span>
+  <h2>零 Core Patch 四项核心机制逐层拆解</h2>
+
+  <h3>3.1 写后失效：直调 Ascend 原生 <code>HiSparseNPUOps</code></h3>
+  <p>C2 压缩源在写满一对 token（<code>pos % 2 == 1</code>）时可能覆写暂态尾部槽位，因此必须立刻失效 Hot 缓存中可能残留的旧副本。<code>vllm-ascend/hisparse/cache_ops.py:369</code> 已在主线实现 <code>hisparse_invalidate_written_slots</code>（含小批量直扫与大批量排序双路径）。<code>#23855</code> 在 <code>_invalidate_written_slots()</code> 中先探测 Core 是否已具备原生 <code>runtime.invalidate_written_slots</code>，未具备时直接构造并缓存单元素 <code>group_table</code> 指针张量调用 <code>runtime.cache_ops.hisparse_invalidate_written_slots(...)</code>。</p>
+
+  <h3>3.2 C2 Hot 容量修正：按物理行 <code>spec.num_states</code> 计算 <code>blocks_per_request</code></h3>
+  <p><code>c410543d</code> 的 <code>get_hisparse_kv_cache_groups()</code> 内部使用 <code>cdiv(config.device_buffer_size, gpu_block_size)</code> 计算每个请求分配的 Hot 块数（其中 <code>gpu_block_size = 128</code>）。但 C2 每块只有 <code>64</code> 行，直接沿用会导致每个请求的 Hot 行数只有预期的一半（甚至装不下 <code>index_topk</code>）。<code>cache_groups()</code> 在拿到 Core 分组结果后，对压缩源按 <code>cdiv(resolved.device_buffer_size, storage_rows)</code> 补齐 <code>blocks_per_request</code>。</p>
+
+  <h3>3.3 实例级绑定封装：零全局污染的 <code>_bind_compressed_storage</code></h3>
+  <p>在 <code>create_source_handle()</code> 中，通过 <code>inspect.signature(create_hisparse_cache_handle).parameters</code> 检查 Core 是否支持 <code>storage_block_size</code>：支持时直接透传；在 <code>c410543d</code> 上不支持时，仅对该 DSV4.1 源返回的 <strong>handle 实例</strong>替换 <code>handle.bind_cache</code> 与 <code>handle.runtime.bind_hot_cache</code>，在 Core <code>bind_hisparse_kv_caches()</code> 传入 <code>block_size=128</code> 时截获并转发 <code>block_size=64</code>，同时把 <code>_ascend_storage_block_size=64</code>、<code>_ascend_logical_block_size=128</code> 挂在实例上。<strong>完全不触碰 Core 全局类，对 GLM-5 / DS-V3.2 零影响。</strong></p>
+
+  <h3>3.4 Worker DMA 压缩映射：<code>compressed_row_mirror_spans</code></h3>
+  <div class="math-box">
+    设逻辑块长 <span class="hl">L = 128</span>，物理压缩行数 <span class="hl">S = 64</span>，压缩比 <span class="hl-warm">r = L / S = 2</span>。<br>
+    给定一段逻辑写入区间 <code>[dst_start, dst_start + count)</code>：<br>
+    • 完整产出的物理压缩行数：<span class="hl">physical_counts = (dst_start + count) // r - dst_start // r</span><br>
+    • 仅保留 <code>physical_counts &gt; 0</code> 的区间（单 token 奇数未满对被自动过滤，不触发无效或越界 DMA）<br>
+    • 源 Resident 坐标：<code>blocks, offsets = divmod(src_start // r, S)</code>；目标 Host 行号：<code>dst_start // r</code>
+  </div>
+  <p>此外，在 <code>AscendHiSparseConnectorWorker</code> 中：<code>_uses_ascend_compressed_dma()</code> 仅在存在携带 <code>_ascend_storage_block_size</code> 的 handle 时返回 <code>True</code>，所有未压缩模型（及未来合入 <code>#65905</code> 后的 Core）100% 透传 <code>super()</code>；且保持 <code>worker.kernel_block_size = resident.block_size = 64</code>，使 <code>RecycledGroupInvalidator</code> 回收块时精确失效 <code>block_id × 64 + [0..63]</code> 的物理行。</p>
+
+  <details class="evidence">
+    <summary>展开关键源码：vllm_ascend/models/deepseek_v41/hisparse.py（实例绑定与写后失效）</summary>
+    <div class="source"><pre><code>def _bind_compressed_storage(handle, storage_block_size: int) -> None:
+    """Adapt Core's logical block_size binding to compressed rows on this handle."""
+    runtime = handle.runtime
+    runtime._ascend_storage_block_size = storage_block_size
+    orig_bind_cache = handle.bind_cache
+    orig_bind_hot_cache = runtime.bind_hot_cache
+
+    def bind_cache(*args, block_size: int, **kwargs):
+        runtime._ascend_logical_block_size = block_size
+        return orig_bind_cache(*args, block_size=storage_block_size, **kwargs)
+
+    def bind_hot_cache(*args, block_size: int, **kwargs):
+        runtime._ascend_logical_block_size = block_size
+        return orig_bind_hot_cache(*args, block_size=storage_block_size, **kwargs)
+
+    handle.bind_cache = bind_cache
+    runtime.bind_hot_cache = bind_hot_cache
+
+
+def _invalidate_written_slots(runtime, written_slots, req_id_per_token) -> None:
+    if hasattr(runtime, "invalidate_written_slots"):
+        runtime.invalidate_written_slots(written_slots, req_id_per_token)
+        return
+    num_tokens = min(written_slots.numel(), req_id_per_token.numel())
+    if num_tokens == 0:
+        return
+    table = runtime.index_group.device_global_indices
+    group_table = getattr(runtime, "_v41_group_table", None)
+    if group_table is None:
+        group_table = torch.tensor([table.data_ptr()], dtype=torch.int64, device=table.device)
+        runtime._v41_group_table = group_table
+    num_state_rows, region_stride = table.shape
+    runtime.cache_ops.hisparse_invalidate_written_slots(
+        group_table,
+        runtime.request_state_indices,
+        req_id_per_token[:num_tokens],
+        written_slots[:num_tokens],
+        num_state_rows,
+        region_stride,
+    )</code></pre></div>
+  </details>
+
+  <details class="evidence">
+    <summary>展开关键源码：vllm_ascend/hisparse/worker.py（compressed_row_mirror_spans）</summary>
+    <div class="source"><pre><code>def compressed_row_mirror_spans(
+    source_starts: np.ndarray,
+    destination_starts: np.ndarray,
+    counts: np.ndarray,
+    *,
+    logical_block_size: int,
+    storage_block_size: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map logical token spans to completed compressed rows, excluding partial groups."""
+    if logical_block_size % storage_block_size:
+        raise ValueError("HiSparse physical rows must divide the logical block.")
+    ratio = logical_block_size // storage_block_size
+    if np.any(source_starts % ratio != destination_starts % ratio):
+        raise ValueError("HiSparse mirror spans have mismatched compression offsets.")
+    physical_counts = (destination_starts + counts) // ratio - destination_starts // ratio
+    valid = physical_counts > 0
+    blocks, offsets = np.divmod(source_starts[valid] // ratio, storage_block_size)
+    return (blocks, offsets, destination_starts[valid] // ratio, physical_counts[valid])</code></pre></div>
+  </details>
+</section>
+
+<!-- ==================== SECTION 04 ==================== -->
+<section class="chapter" id="c4">
+  <span class="num">SECTION 04</span>
+  <h2>边界取舍：为什么不 Patch 调度器 <code>KVCacheCoordinator</code>？</h2>
+  <p>上游 <code>vllm#65970</code> 中唯一无法通过子类/实例封装解决的改动，是 <code>KVCacheCoordinator.get_num_blocks_to_allocate</code> 与 <code>allocate_new_blocks</code> 中的 <code>get_transition_reclaimable_blocks</code>（在 chunked prefill 期间如果 GPU 块不足，先分配 Hot 块并立刻 <code>update_residency</code> 释放干净的 Resident 页来给下一个 chunk 腾块）。</p>
+  <div class="note">
+    <strong>设计取舍与影响范围：</strong>
+    <ul style="margin:8px 0 0">
+      <li><strong>不 Patch 的原因</strong>：<code>KVCacheCoordinator</code> 位于上游调度核心热路径，变更频繁；在插件仓 monkey-patch 会带来高维护风险与升级冲突。</li>
+      <li><strong>实际影响边界</strong>：功能、精度与常规并发 100% 不受影响；仅当极端超长上下文 + 极限并发把 HBM 打满到必须“边 prefill 边回收 clean resident page”才能推进 chunk 时，缺少该优化会更早触发 preemption（抢占），导致满载并发上限略低。待上游 <code>vllm#65970</code> 合入后自动生效。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ==================== SECTION 05 ==================== -->
+<section class="chapter" id="c5">
+  <span class="num">SECTION 05</span>
+  <h2>性能验收现象剖析与 DSV4.1 HiSparse 优化路线</h2>
+  <p>在 <code>60K 上下文 · C=80</code> 的初步对照压测中，开启 HiSparse 后观察到 <strong>TPOT_mean 降低 9.9%（110.62 ms vs 122.85 ms）、TPOT_p50 降低 22.5%（100.19 ms vs 129.30 ms）</strong>，但<strong>总吞吐几乎没有正收益</strong>。从架构与数据流拆解，根因非常明确：</p>
+
+  <div class="grid-3">
+    <div class="mini-card">
+      <h4><span class="badge red">原因 1</span>单源卸载省显存比例太小</h4>
+      <p>默认 <code>dsv41_sources=[20]</code> 仅卸载 4 个长 KV 源中的 L20（且 L20 本身是 C2 2:1 压缩源，每页仅 20 KB）。SWA、非卸载的 L2/L8/L14、Indexer K 与 Ring 仍全量常驻 HBM，省出的显存不足以像 GLM-5 那样让最大并发翻倍。</p>
+    </div>
+    <div class="mini-card">
+      <h4><span class="badge warm">原因 2</span>60K 场景总吞吐被 Prefill 主导</h4>
+      <p>总吞吐由 <code>(input + output) / makespan</code> 决定。60K 输入 + 短输出场景下，端到端时间大头消耗在 Prefill 计算与 chunked prefill 排队；Decode TPOT 下降 10%–22% 被 Prefill 耗时稀释，难以体现在总吞吐上。</p>
+    </div>
+    <div class="mini-card">
+      <h4><span class="badge">原因 3</span>Decode 未打满并发或存在额外固定开销</h4>
+      <p>若卸载后仍固定在同一并发（C=80）且未触发大量 HBM 抢占，HiSparse 释放的显存未转化为更高有效并发；同时每次写入仍执行 <code>invalidate_written_slots</code>，Prefill 缺失页路径也会触发 <code>gather_prefill_cache</code> 临时 staging。</p>
+    </div>
+  </div>
+
+  <h3>下一步性能验收与优化抓手（按投入产出比排序）</h3>
+  <ol class="explain-list">
+    <li><strong>扩大卸载源范围（收益上限最高）</strong>：实测对比 <code>dsv41_sources=[20]</code>、<code>[14, 20]</code>、<code>[8, 14, 20]</code> 与全源 <code>[2, 8, 14, 20]</code>。L2/L8/L14 均为 C1 源（每页 <code>128 × 320 = 40 KB</code>，是 L20 的 2 倍），多卸载 1–3 个 C1 源可显著放大 HBM 释放量，把收益转化为更高的无抢占并发上限（如 C=80 → C=120/160）或更长上下文（60K → 128K），重点验收<strong>长输出（如 60K in / 4K–8K out）与高并发（打满基线 HBM 触发抢占）</strong>场景。</li>
+    <li><strong>量化 <code>swap_stats</code> 与 <code>device_buffer_size</code> 调优</strong>：采集每个卸载源的 Resident Hit / Hot Hit / Host Miss 占比。若几乎无 Miss，可缩减 <code>device_buffer_size</code> 把 Hot 预留显存还给并发池；若 Miss 偏高，重点分析 H2D 带宽与 <code>CopyStream</code> / <code>ComputeStream</code> 重叠效率。</li>
+    <li><strong>削减固定开销（<code>finish_source_write</code> 与 Prefill Staging）</strong>：
+      <ul>
+        <li>C2 源在 Decode 奇数步（无满对写入）时，<code>resident_write_slots</code> 全为 <code>-1</code>，当前仍会进入 <code>finish_source_write</code> 触发一次 <code>invalidate_written_slots</code> kernel launch，可按是否存在有效写槽做轻量跳过（需保证不破坏 ACLGraph 静态图拓扑）。</li>
+        <li>在 Prefill <code>all_context_pages_resident=False</code> 路径下，核查 <code>gather_prefill_cache</code> 临时显存分配与 D2D 搬运占比，优先复用持久化 staging workspace。</li>
+      </ul>
+    </li>
+    <li><strong>极限高并发验收配合 <code>vllm#65970</code></strong>：在基线明显发生 HBM preemption 的并发点，对比开启 <code>get_transition_reclaimable_blocks</code> 前后的抢占次数与总吞吐差值，确认是否值得推动上游优先合入。</li>
+  </ol>
+</section>
+
+<footer>
+  固定代码：<code>vllm-ascend</code> PR <a href="https://github.com/vllm-project/vllm-ascend/pull/23855">#23855</a>（<code>aacaa9982</code>，base <code>97354ef99</code>）· 锁定 Core <code>c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15</code><br>
+  返回 <a href="index.html">目录首页</a> · 源码版权与许可证见各原仓库。
+</footer>
+</main></div>
+<script>
+const toggle=document.getElementById('toggle-evidence');
+if(toggle)toggle.addEventListener('click',()=>{const open=toggle.getAttribute('aria-expanded')!=='true';document.querySelectorAll('details.evidence').forEach(x=>x.open=open);toggle.setAttribute('aria-expanded',String(open));toggle.textContent=open?'折叠全部源码':'展开全部源码';});
+document.getElementById('print-page')?.addEventListener('click',()=>window.print());
+const links=[...document.querySelectorAll('.toc a')];
+const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting)links.forEach(a=>a.classList.toggle('active',a.hash==='#'+e.target.id));},{rootMargin:'-5% 0px -80% 0px'});
+document.querySelectorAll('.chapter').forEach(s=>observer.observe(s));
+window.addEventListener('scroll',()=>{const total=document.documentElement.scrollHeight-innerHeight;document.getElementById('progress').style.width=(total>0?scrollY/total*100:0)+'%';},{passive:true});
+</script></body></html>
