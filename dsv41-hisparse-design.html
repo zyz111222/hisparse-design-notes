@@ -102,18 +102,18 @@ footer{padding-top:24px;font-size:12px;color:var(--muted)}
     <button type="button" id="toggle-evidence" aria-expanded="false">展开全部源码</button>
     <button type="button" id="print-page">打印 / PDF</button>
   </div>
-  <small>固定提交：<code>aacaa9982</code>（base <code>97354ef99</code>）<br>锁定 Core：<code>c410543d9</code>（未修改）<br>关联 PR：<a href="https://github.com/vllm-project/vllm-ascend/pull/23855">vllm-ascend#23855</a> · <a href="https://github.com/vllm-project/vllm-ascend/pull/23034">#23034</a></small>
+  <small>固定提交：<code>b1b65f0c1</code>（base <code>97354ef99</code>）<br>锁定 Core：<code>c410543d9</code>（未修改）<br>关联 PR：<a href="https://github.com/vllm-project/vllm-ascend/pull/23855">vllm-ascend#23855</a> · <a href="https://github.com/vllm-project/vllm-ascend/pull/23034">#23034</a></small>
 </aside>
 
 <main>
 <header>
-  <span class="eyebrow">PR #23855 · MODEL / A5 / HISPARSE · COMMIT AACAA9982</span>
-  <h1>DeepSeek-V4.1 HiSparse 独立适配设计：<br>零 Core Patch、C2 坐标对齐与性能优化路线</h1>
-  <p class="lede">如何在 <code>vllm-ascend</code> 锁定上游 Core（<code>c410543d</code>）且上游 <code>vllm#65905</code> / <code>#65970</code> 尚未合入的前提下，不引入全局 Core monkey-patch、仅通过已有子类与实例级封装完成 DeepSeek-V4.1（A5 MXFP4 + C2 压缩长 KV）的 HiSparse 选择性卸载？本篇按架构分层拆解设计思路、坐标推导、边界取舍与性能验收优化方向。</p>
+  <span class="eyebrow">PR #23855 · MODEL / A5 / HISPARSE · COMMIT B1B65F0C1</span>
+  <h1>DeepSeek-V4.1 HiSparse 独立适配与性能突破：<br>零 Core Patch、HMA 块对齐打包与 8 卡 A5 实测</h1>
+  <p class="lede">如何在 <code>vllm-ascend</code> 锁定上游 Core（<code>c410543d</code>）且不引入全局 Core monkey-patch 的前提下完成 DeepSeek-V4.1 的 HiSparse 独立适配，并定位解决导致旧版 HiSparse 稳态并发反向倒退（<code>3.05x</code> vs Baseline <code>3.29x</code>）的 Ring/SWA HMA 块膨胀瓶颈？本篇结合 8 卡 A5 实测，拆解架构分层、四项独立机制与让 262K 稳态并发翻倍（<code>6.69x</code>）、吞吐提升 <code>+18.8%</code> 的动态分组打包设计。</p>
   <div class="meta">
-    <p><strong>独立适配 PR：</strong><a href="https://github.com/vllm-project/vllm-ascend/pull/23855">vllm-project/vllm-ascend#23855</a>（分支 <code>feat/dsv41-a5-hisparse-standalone</code> @ <code>aacaa9982</code>，base <code>97354ef99</code>）</p>
+    <p><strong>独立适配 PR：</strong><a href="https://github.com/vllm-project/vllm-ascend/pull/23855">vllm-project/vllm-ascend#23855</a>（分支 <code>feat/dsv41-a5-hisparse-standalone</code> @ <code>b1b65f0c1</code>，base <code>97354ef99</code>）</p>
     <p><strong>对照 PR（强依赖上游）：</strong><a href="https://github.com/vllm-project/vllm-ascend/pull/23034">vllm-project/vllm-ascend#23034</a>（@ <code>7abf40698</code>，要求上游 <a href="https://github.com/vllm-project/vllm/pull/65905">vllm#65905</a> + <a href="https://github.com/vllm-project/vllm/pull/65970">vllm#65970</a>）</p>
-    <p><strong>单测验证：</strong>在未修改 Core 容器（<code>192.168.45.34</code>）上 <code>test_deepseek_v41_hisparse.py</code>（10/10）、<code>test_deepseek_v41_cache.py</code>（155/155）、<code>test_hisparse_worker.py</code> 与 <code>test_hisparse_recycled_invalidate.py</code> 共 <strong>201 passed, 0 failed</strong>。</p>
+    <p><strong>单测与 8× A5 实测：</strong>未修改 Core 单测 <strong>204 passed, 0 failed</strong>；8× Ascend 950DT 实机（<code>DP=8 TP=1, gpu_mem_util=0.70</code>）<strong>262K 稳态并发 <code>6.69x</code>（+103.3% vs Baseline）、<code>out_tps</code> +18.8%、<code>TTFT</code> -43.0%、<code>TPOT_mean</code> -9.8%</strong>。</p>
   </div>
 </header>
 
@@ -121,7 +121,7 @@ footer{padding-top:24px;font-size:12px;color:var(--muted)}
 <section class="chapter" id="c1">
   <span class="num">SECTION 01</span>
   <h2>背景：DeepSeek-V4.1 的混合 KV 形态与上游依赖拆解</h2>
-  <p>与 GLM-5 / DeepSeek-V3.2 所有 MLA 层同构且压缩比为 1:1 不同，DeepSeek-V4.1 在 A5 上拥有四类异构缓存平面：<strong>SWA 滑动窗口 KV</strong>、<strong>Compressor 环形状态缓冲（<code>CircularBufferSpec</code>）</strong>、<strong>Split/Folded Indexer K 缓存</strong>，以及 <strong>4 个跨层共享的稀疏长上下文 KV 源（L2/L8/L14 为 C1，L20 为 C2 2:1 压缩）</strong>。其中 C2 源的逻辑块大小是 <code>block_size = 128</code> 个 token，但每页物理存储只有 <code>spec.num_states = 64</code> 行 MXFP4 数据（每行 <code>320 B</code>，整页 <code>20,480 B</code>）。</p>
+  <p>与 GLM-5 / DeepSeek-V3.2 所有 MLA 层同构且压缩比为 1:1 不同，<code>DeepSeek-V4.1-Flash-1017</code> 在 A5 上拥有四类异构缓存平面：<strong>43 层 SWA 滑动窗口 KV（单层 <code>128 × 544 = 69,632 B</code>）</strong>、<strong>3 层 Compressor 环形状态缓冲（<code>CircularBufferSpec</code>，BF16 单层 <code>131,072 B</code> / <code>origin/main</code> FP32 单层 <code>262,144 B</code>）</strong>、<strong>9 层 Split/Folded Indexer K 缓存（合计 <code>65,280 B</code>）</strong>，以及 <strong>4 个跨层共享的长上下文 KV 源（L2/L8/L14 为 C2 2:1 压缩，每页 <code>64 × 320 = 20,480 B</code>；L20 为 C1 未压缩，每页 <code>128 × 320 = 40,960 B</code>）</strong>。</p>
 
   <div class="grid-2">
     <div class="mini-card">
@@ -365,40 +365,85 @@ def _invalidate_written_slots(runtime, written_slots, req_id_per_token) -> None:
 <!-- ==================== SECTION 05 ==================== -->
 <section class="chapter" id="c5">
   <span class="num">SECTION 05</span>
-  <h2>性能验收现象剖析与 DSV4.1 HiSparse 优化路线</h2>
-  <p>在 <code>60K 上下文 · C=80</code> 的初步对照压测中，开启 HiSparse 后观察到 <strong>TPOT_mean 降低 9.9%（110.62 ms vs 122.85 ms）、TPOT_p50 降低 22.5%（100.19 ms vs 129.30 ms）</strong>，但<strong>总吞吐几乎没有正收益</strong>。从架构与数据流拆解，根因非常明确：</p>
+  <h2>性能突破根因与 8 卡 A5 实测对比：HMA Ring/SWA 动态分组打包</h2>
+  <p>此前在 <code>192.168.45.34</code>（8× Ascend 950DT，<code>DP=8 TP=1, gpu-memory-utilization=0.70, max-model-len=262144</code>）实测发现，旧版 HiSparse 哪怕把 4 个长 KV 源 <code>[2,8,14,20]</code> 全部卸载，GPU KV 总块数也仅有 <code>9,329</code> 块，262K 稳态最大并发反而从 Baseline 的 <code>3.29x</code> <strong>倒退至 <code>3.05x</code></strong>，且 <code>TPOT</code> 劣化。</p>
 
-  <div class="grid-3">
-    <div class="mini-card">
-      <h4><span class="badge red">原因 1</span>单源卸载省显存比例太小</h4>
-      <p>默认 <code>dsv41_sources=[20]</code> 仅卸载 4 个长 KV 源中的 L20（且 L20 本身是 C2 2:1 压缩源，每页仅 20 KB）。SWA、非卸载的 L2/L8/L14、Indexer K 与 Ring 仍全量常驻 HBM，省出的显存不足以像 GLM-5 那样让最大并发翻倍。</p>
-    </div>
-    <div class="mini-card">
-      <h4><span class="badge warm">原因 2</span>60K 场景总吞吐被 Prefill 主导</h4>
-      <p>总吞吐由 <code>(input + output) / makespan</code> 决定。60K 输入 + 短输出场景下，端到端时间大头消耗在 Prefill 计算与 chunked prefill 排队；Decode TPOT 下降 10%–22% 被 Prefill 耗时稀释，难以体现在总吞吐上。</p>
-    </div>
-    <div class="mini-card">
-      <h4><span class="badge">原因 3</span>Decode 未打满并发或存在额外固定开销</h4>
-      <p>若卸载后仍固定在同一并发（C=80）且未触发大量 HBM 抢占，HiSparse 释放的显存未转化为更高有效并发；同时每次写入仍执行 <code>invalidate_written_slots</code>，Prefill 缺失页路径也会触发 <code>gather_prefill_cache</code> 临时 staging。</p>
-    </div>
+  <div class="warn">
+    <strong>实测定位的真正根因（HMA 全局块膨胀 2.5×–2.9×）：</strong>
+    <ol style="margin:8px 0 0">
+      <li><strong>3 层 Compressor Ring 绑成 1 组</strong>：每个请求在每层 Ring 仅占 1 个固定块，但旧代码 <code>width = len(partition) = 3</code> 把 3 层绑进同一 <code>KVCacheGroupSpec</code>，单组高达 <code>3 × 131,072 = 393,216 B</code>（在 <code>origin/main</code> FP32 下高达 <code>786,432 B</code>）。</li>
+      <li><strong>SWA 固定 <code>width = 4</code></strong>：4 层 SWA 绑成 <code>278,528 B</code>。在 HMA <code>BLHNC</code> 共享块池中，<code>pool_bytes_per_block</code> 被对齐撑大至 <code>409,600 B</code>（<code>origin/main</code> 达 <code>819,200 B</code>），导致每 128 token 仅需 <code>126,720 B</code>（卸载 <code>[20]</code>）的线性块浪费超过 <strong>69% 内部填充</strong>。</li>
+      <li><strong>优化算法（15 行纯算术，零 Core 依赖）</strong>：将 3 层 Ring 拆为单层独立组（<code>width = 1</code>），然后按 <code>BLHNC</code> 对齐粒度计算 <code>target_block_bytes = cdiv(raw_target, align) * align</code>，动态打包 SWA 组宽 <code>width = max(1, target_block_bytes // swa_page)</code>（BF16 Ring 下 <code>target=163,840 B → width=2</code>，FP32 Ring 下 <code>target=286,720 B → width=4</code>），在不撑大块长的前提下将 SWA 组数压缩到最少。</li>
+    </ol>
   </div>
 
-  <h3>下一步性能验收与优化抓手（按投入产出比排序）</h3>
-  <ol class="explain-list">
-    <li><strong>扩大卸载源范围（收益上限最高）</strong>：实测对比 <code>dsv41_sources=[20]</code>、<code>[14, 20]</code>、<code>[8, 14, 20]</code> 与全源 <code>[2, 8, 14, 20]</code>。L2/L8/L14 均为 C1 源（每页 <code>128 × 320 = 40 KB</code>，是 L20 的 2 倍），多卸载 1–3 个 C1 源可显著放大 HBM 释放量，把收益转化为更高的无抢占并发上限（如 C=80 → C=120/160）或更长上下文（60K → 128K），重点验收<strong>长输出（如 60K in / 4K–8K out）与高并发（打满基线 HBM 触发抢占）</strong>场景。</li>
-    <li><strong>量化 <code>swap_stats</code> 与 <code>device_buffer_size</code> 调优</strong>：采集每个卸载源的 Resident Hit / Hot Hit / Host Miss 占比。若几乎无 Miss，可缩减 <code>device_buffer_size</code> 把 Hot 预留显存还给并发池；若 Miss 偏高，重点分析 H2D 带宽与 <code>CopyStream</code> / <code>ComputeStream</code> 重叠效率。</li>
-    <li><strong>削减固定开销（<code>finish_source_write</code> 与 Prefill Staging）</strong>：
-      <ul>
-        <li>C2 源在 Decode 奇数步（无满对写入）时，<code>resident_write_slots</code> 全为 <code>-1</code>，当前仍会进入 <code>finish_source_write</code> 触发一次 <code>invalidate_written_slots</code> kernel launch，可按是否存在有效写槽做轻量跳过（需保证不破坏 ACLGraph 静态图拓扑）。</li>
-        <li>在 Prefill <code>all_context_pages_resident=False</code> 路径下，核查 <code>gather_prefill_cache</code> 临时显存分配与 D2D 搬运占比，优先复用持久化 staging workspace。</li>
-      </ul>
-    </li>
-    <li><strong>极限高并发验收配合 <code>vllm#65970</code></strong>：在基线明显发生 HBM preemption 的并发点，对比开启 <code>get_transition_reclaimable_blocks</code> 前后的抢占次数与总吞吐差值，确认是否值得推动上游优先合入。</li>
-  </ol>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>方案（8× Ascend 950DT，同口径 <code>bench_tpot.py</code> <code>C=16 N=64</code>）</th>
+          <th>GPU KV 块数</th>
+          <th>KV 容量 (tokens)</th>
+          <th>262K 稳态并发</th>
+          <th><code>out_tps</code></th>
+          <th><code>TTFT_mean</code></th>
+          <th><code>TPOT_mean</code></th>
+          <th><code>TPOT_p50</code></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Baseline（HiSparse OFF）</strong></td>
+          <td>9,125</td>
+          <td>862,005</td>
+          <td>3.29x</td>
+          <td>439.18 tok/s</td>
+          <td>2.151 s</td>
+          <td>27.18 ms</td>
+          <td>26.27 ms</td>
+        </tr>
+        <tr>
+          <td>旧 HiSparse（<code>[2,8,14,20]</code>，<code>ring=3, swa=4</code>）</td>
+          <td>9,329</td>
+          <td>757,837</td>
+          <td>3.05x (-7.3%)</td>
+          <td>461.93 tok/s</td>
+          <td>1.370 s</td>
+          <td>28.46 ms (+4.7%)</td>
+          <td>27.33 ms (+4.0%)</td>
+        </tr>
+        <tr>
+          <td>中间对比（<code>[20]</code>，<code>ring=1, swa=1</code>）</td>
+          <td>23,696</td>
+          <td>1,247,091</td>
+          <td>4.80x (+45.9%)</td>
+          <td>491.87 tok/s</td>
+          <td>1.213 s</td>
+          <td>25.67 ms (-5.6%)</td>
+          <td>26.94 ms</td>
+        </tr>
+        <tr>
+          <td><strong>#23855 最终版（<code>[20]</code>，<code>ring=1, swa=auto(2)</code>）</strong></td>
+          <td><strong>23,685 (2.60×)</strong></td>
+          <td><strong>1,727,087 (2.00×)</strong></td>
+          <td><strong>6.69x (+103.3%)</strong></td>
+          <td><strong>521.62 tok/s (+18.8%)</strong></td>
+          <td><strong>1.227 s (-43.0%)</strong></td>
+          <td><strong>24.52 ms (-9.8%)</strong></td>
+          <td><strong>24.63 ms (-6.2%)</strong></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="takeaway">
+    <strong>为什么默认只卸载 <code>[20]</code> 反而是当前最优解？</strong>
+    <p style="margin-top:8px;margin-bottom:0">卸载 L20（C1 源，40 KiB）后，剩余驻留线性组 <code>G1</code> 降至 <code>126,720 B</code>，已低于单层 Ring 块长（<code>131,072 B</code> / <code>262,144 B</code>），在 <code>163,840 B</code> 对齐块内填满率达 <strong>77%–96%</strong>；再继续卸载 L2/L8/L14 并不能进一步缩小 <code>pool_bytes_per_block</code>（仍受限于单层 Ring 大小），反而会增加 3 倍 Hot 块预留和 4 倍 <code>swap_in</code> / DMA / 失效开销。若未来要继续从 <code>6.69x</code> 向 <code>10x+</code> 突破，下一步方向是让 <code>G1</code> 在单块内多页装箱（<code>block_size = 256 / 512</code>，把 <code>[2,8,14,20]</code> 省出的 <code>65 KiB</code> 线性组按 2–4 页装入一个 <code>160 KiB / 280 KiB</code> 物理块）。</p>
+  </div>
 </section>
 
 <footer>
-  固定代码：<code>vllm-ascend</code> PR <a href="https://github.com/vllm-project/vllm-ascend/pull/23855">#23855</a>（<code>aacaa9982</code>，base <code>97354ef99</code>）· 锁定 Core <code>c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15</code><br>
+  固定代码：<code>vllm-ascend</code> PR <a href="https://github.com/vllm-project/vllm-ascend/pull/23855">#23855</a>（<code>b1b65f0c1</code>，base <code>97354ef99</code>）· 锁定 Core <code>c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15</code><br>
   返回 <a href="index.html">目录首页</a> · 源码版权与许可证见各原仓库。
 </footer>
 </main></div>
