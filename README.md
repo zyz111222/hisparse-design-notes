@@ -17,7 +17,7 @@
 
 2026-11-17：`pr21892-walkthrough.html` 改为整份 #21892 的图解设计，14张图、12章，覆盖初始化、查询/写入布局、同步/异步加载、Prolog/Native、Prefill/Decode/混合步、Graph、MTP、Host保存/重叠、回收与PD边界；原固定源码/diff保留在折叠附录。固定 Ascend `0cfbf72e2331fc3035119af7a3231d5db6331b92` / Core `ba15685ab7f4f5fbed8630bbb7441f8837e76fbe`。
 
-## PR #22716 HMA 整页对齐与 PCP Prefill 修复
+## PR #22716 16 行子页 PA_BSND、统一 Staged Prefill 与 PCP Padding 修复
 
-[当前网页](https://zyz111222.github.io/hisparse-design-notes/pr22716-walkthrough.html) · [PR #22716](https://github.com/vllm-project/vllm-ascend/pull/22716)（`6bbc97a1`，标题：`[Bugfix][HiSparse] Align HMA block stride to full MLA pages and support PCP prefill padding`）：针对 HMA 共享池 `block_stride` 未整页对齐、`PCP > 1` padding 门禁误杀及 BF16 路径未复用 paged SFA 的问题，详解 HMA 44 组装箱与 640 行（5 页）推导、`binding.py` 整页对齐与 `sfa_hisparse.py` 原生 `PA_BSND` 零拷贝快路径（已移除冗余 Resident `TND` 兜底），附全量逐行中文源码精讲与 A3/A5 四方实测对比。
+[当前网页](https://zyz111222.github.io/hisparse-design-notes/pr22716-walkthrough.html) · [PR #22716](https://github.com/vllm-project/vllm-ascend/pull/22716)（`92236fdd8`，标题：`[Bugfix][HiSparse] Use 16-row sub-page PA_BSND and unified staged prefill with PCP padding`）：针对 HMA 共享池 1-row `568` 行无法直走 `PA_BSND` 与 128-row 整页 `640` 行损失 `-11.25%` GPU blocks 的矛盾、`PCP > 1` padding 切片与负占位符越界，以及非常驻/未对齐 C8 与 BF16 staged 路径未统一复用 `PA_BSND` 的问题，详解 `MultipleOf(16)` 子页对齐与 `gcd(576, 128) = 64` 零拷贝重解释（较 128-row 整页挽回 `+11.1%` GPU blocks / `9.52x` 并发）、统一 C8/BF16 Staged `PA_BSND` 与 `_attention_physical` 回退、双 vLLM Core（`v0.34.0` & `c410543`）真实规划器 UT 及 8 卡 Ascend A5 实测。
 
